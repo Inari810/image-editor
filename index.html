@@ -8,6 +8,7 @@
     <link rel="manifest" href="./manifest.json">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="apple-touch-icon" href="./icon-192.png">
     <!-- Google Fonts: M PLUS Rounded 1c (Bold / ExtraBold) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -15,8 +16,8 @@
     <style>
         * {
             box-sizing: border-box;
-            touch-action: none;
             user-select: none;
+            -webkit-user-select: none;
         }
 
         body {
@@ -28,10 +29,12 @@
             flex-direction: column;
             height: 100dvh;
             overflow: hidden;
+            touch-action: none;
         }
 
         .toolbar,
-        .stampbar {
+        .stampbar,
+        .subbar {
             display: flex;
             gap: 6px;
             padding: 7px 8px;
@@ -40,6 +43,14 @@
             white-space: nowrap;
             border-bottom: 1px solid #444;
             align-items: center;
+            touch-action: pan-x;
+            -webkit-overflow-scrolling: touch;
+        }
+
+        .toolbar>*,
+        .stampbar>*,
+        .subbar>* {
+            flex-shrink: 0;
         }
 
         .stampbar {
@@ -90,8 +101,6 @@
         }
 
         .subbar {
-            display: flex;
-            align-items: center;
             gap: 8px;
             padding: 6px 10px;
             background: #252525;
@@ -101,7 +110,8 @@
 
         .subbar input[type="range"] {
             flex: 1;
-            min-width: 70px;
+            min-width: 90px;
+            touch-action: pan-x;
         }
 
         .subbar input[type="color"] {
@@ -114,7 +124,7 @@
 
         #fontStatus {
             font-size: 11px;
-            padding: 2px 6px;
+            padding: 3px 7px;
             border-radius: 4px;
             background: #444;
         }
@@ -127,12 +137,14 @@
             overflow: hidden;
             position: relative;
             background: #121212;
+            touch-action: none;
         }
 
         canvas {
             max-width: 100%;
             max-height: 100%;
             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+            touch-action: none;
         }
     </style>
 </head>
@@ -159,7 +171,7 @@
 
     <div class="subbar">
         <span>サイズ:</span>
-        <input type="range" id="sizeSlider" min="15" max="300" value="60">
+        <input type="range" id="sizeSlider" min="15" max="400" value="60">
         <span>フチ:</span>
         <input type="color" id="strokeColor" value="#000000">
         <span>文字:</span>
@@ -193,6 +205,12 @@
         let hasMoved = false;
         let dragOffset = { x: 0, y: 0 };
 
+        // ピンチ操作用の状態管理
+        let activePointers = new Map();
+        let isPinching = false;
+        let pinchStartDist = 0;
+        let pinchStartSize = 60;
+
         let historyStack = [];
         const MAX_HISTORY = 20;
 
@@ -201,11 +219,11 @@
         const resetBtn = document.getElementById('resetBtn');
         const stampBar = document.getElementById('stampBar');
         const fontStatus = document.getElementById('fontStatus');
+        const sizeSlider = document.getElementById('sizeSlider');
 
         // --- Google Fonts 読み込み保証＆状態表示 ---
         async function ensureFontLoaded() {
             try {
-                // 日本語サブセットを含めて確実にロードさせるためサンプル文字を指定
                 const loaded = await document.fonts.load(`800 40px ${FONT_NAME}`, 'あア亜OKサンプル');
                 if (loaded.length > 0) {
                     fontStatus.textContent = '🔤 丸ゴシックOK';
@@ -213,7 +231,7 @@
                     return true;
                 }
             } catch (e) { }
-            fontStatus.textContent = '⚠️ オフライン(標準フォント)';
+            fontStatus.textContent = '⚠️ オフライン(標準)';
             fontStatus.style.background = '#9b2c2c';
             return false;
         }
@@ -299,7 +317,6 @@
             stampBar.appendChild(btn);
         }
 
-        // フォント読み込み完了後にスタンプ初期化＆再描画
         ensureFontLoaded().then(() => {
             initStamps();
             render();
@@ -375,7 +392,7 @@
         btnSelect.onclick = () => { mode = 'select'; btnSelect.classList.add('active'); btnBlur.classList.remove('active'); };
         btnBlur.onclick = () => { mode = 'blur'; btnBlur.classList.add('active'); btnSelect.classList.remove('active'); };
 
-        // テキスト追加（入力文字のグリフも事前にロード保証）
+        // テキスト追加
         document.getElementById('addText').onclick = async () => {
             if (!baseCanvas.width) return;
             const text = prompt('表示する文字を入力してください:', 'サンプル文字');
@@ -443,7 +460,6 @@
         };
 
         // UI連動（サイズ・色・削除）
-        const sizeSlider = document.getElementById('sizeSlider');
         sizeSlider.addEventListener('pointerdown', () => {
             if (mode === 'select' && selectedItem) saveHistory();
         });
@@ -476,7 +492,7 @@
         function selectItem(item) {
             selectedItem = item;
             if (item) {
-                sizeSlider.value = item.size;
+                sizeSlider.value = Math.min(400, Math.max(15, Math.round(item.size)));
                 if (item.type === 'text') {
                     document.getElementById('strokeColor').value = item.stroke;
                     document.getElementById('fillColor').value = item.fill;
@@ -494,7 +510,6 @@
             };
         }
 
-        // アイテムの当たり判定・枠サイズ取得
         function getItemBounds(it) {
             if (it.type === 'text') {
                 ctx.save();
@@ -507,9 +522,51 @@
             return { w: it.size, h: it.size };
         }
 
+        function getPinchDistance(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+
+        function getPinchCenter(p1, p2) {
+            return { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+        }
+
+        // --- タッチ／ポインター操作（1本指移動＆2本指ピンチイン・ピンチアウト） ---
         canvas.addEventListener('pointerdown', (e) => {
             if (!baseCanvas.width) return;
+            canvas.setPointerCapture(e.pointerId);
             const pos = getPos(e);
+            activePointers.set(e.pointerId, pos);
+
+            // 2本指になった場合：ピンチ拡大縮小開始
+            if (activePointers.size === 2 && mode === 'select') {
+                const pts = Array.from(activePointers.values());
+                // アイテム未選択なら2本指の中心付近にあるアイテムを自動選択
+                if (!selectedItem) {
+                    const center = getPinchCenter(pts[0], pts[1]);
+                    for (let i = items.length - 1; i >= 0; i--) {
+                        const it = items[i];
+                        const { w, h } = getItemBounds(it);
+                        if (Math.abs(center.x - it.x) <= w / 2 && Math.abs(center.y - it.y) <= h / 2) {
+                            selectItem(it);
+                            break;
+                        }
+                    }
+                }
+                if (selectedItem) {
+                    isPinching = true;
+                    isDragging = false;
+                    pinchStartDist = Math.max(10, getPinchDistance(pts[0], pts[1]));
+                    pinchStartSize = selectedItem.size;
+                    const center = getPinchCenter(pts[0], pts[1]);
+                    dragOffset.x = center.x - selectedItem.x;
+                    dragOffset.y = center.y - selectedItem.y;
+                    saveHistory();
+                    render();
+                }
+                return;
+            }
+
+            // 1本指の操作
             isDragging = true;
             hasMoved = false;
 
@@ -537,8 +594,29 @@
         });
 
         canvas.addEventListener('pointermove', (e) => {
-            if (!isDragging || !baseCanvas.width) return;
+            if (!baseCanvas.width || !activePointers.has(e.pointerId)) return;
             const pos = getPos(e);
+            activePointers.set(e.pointerId, pos);
+
+            // ピンチイン／ピンチアウト中
+            if (isPinching && activePointers.size >= 2 && selectedItem) {
+                const pts = Array.from(activePointers.values());
+                const currentDist = getPinchDistance(pts[0], pts[1]);
+                const scale = currentDist / pinchStartDist;
+                const newSize = Math.min(600, Math.max(15, Math.round(pinchStartSize * scale)));
+                selectedItem.size = newSize;
+                sizeSlider.value = Math.min(400, newSize);
+
+                // 2本指の中心に合わせて位置も追従
+                const center = getPinchCenter(pts[0], pts[1]);
+                selectedItem.x = center.x - dragOffset.x;
+                selectedItem.y = center.y - dragOffset.y;
+
+                render();
+                return;
+            }
+
+            if (!isDragging) return;
             if (mode === 'blur') {
                 applyBlur(pos.x, pos.y);
                 render();
@@ -553,12 +631,21 @@
             }
         });
 
-        window.addEventListener('pointerup', () => {
-            isDragging = false;
-            hasMoved = false;
-        });
+        function handlePointerUp(e) {
+            activePointers.delete(e.pointerId);
+            if (activePointers.size < 2) {
+                isPinching = false;
+            }
+            if (activePointers.size === 0) {
+                isDragging = false;
+                hasMoved = false;
+            }
+        }
 
-        // 手動ぼかし（iOS Safariでも確実に動作する縮小・拡大スムージング方式）
+        canvas.addEventListener('pointerup', handlePointerUp);
+        canvas.addEventListener('pointercancel', handlePointerUp);
+
+        // 手動ぼかし
         function applyBlur(x, y) {
             const r = brushSize;
             const sx = Math.max(0, Math.floor(x - r));
