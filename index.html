@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="ja">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>軽量画像エディタ</title>
+    <link rel="manifest" href="./manifest.json">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <!-- Google Fonts: M PLUS Rounded 1c (Bold / ExtraBold) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@700;800&display=swap" rel="stylesheet">
+    <style>
+        * {
+            box-sizing: border-box;
+            touch-action: none;
+            user-select: none;
+        }
+
+        body {
+            margin: 0;
+            background: #1e1e1e;
+            color: #fff;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+            display: flex;
+            flex-direction: column;
+            height: 100dvh;
+            overflow: hidden;
+        }
+
+        .toolbar,
+        .stampbar {
+            display: flex;
+            gap: 6px;
+            padding: 7px 8px;
+            background: #2c2c2c;
+            overflow-x: auto;
+            white-space: nowrap;
+            border-bottom: 1px solid #444;
+            align-items: center;
+        }
+
+        .stampbar {
+            background: #222;
+            padding: 5px 8px;
+            font-size: 12px;
+        }
+
+        button,
+        label.btn {
+            background: #3d3d3d;
+            color: #fff;
+            border: 1px solid #555;
+            padding: 7px 11px;
+            border-radius: 6px;
+            font-size: 13px;
+            cursor: pointer;
+        }
+
+        button.stamp-btn {
+            padding: 4px 9px;
+            font-size: 16px;
+            background: #333;
+        }
+
+        button:disabled {
+            opacity: 0.4;
+            cursor: not-allowed;
+        }
+
+        button.active {
+            background: #2b6cb0;
+            border-color: #63b3ed;
+        }
+
+        button.primary {
+            background: #2f855a;
+            border-color: #68d391;
+        }
+
+        button.danger {
+            background: #9b2c2c;
+            border-color: #fc8181;
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        .subbar {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 10px;
+            background: #252525;
+            font-size: 12px;
+            border-bottom: 1px solid #333;
+        }
+
+        .subbar input[type="range"] {
+            flex: 1;
+            min-width: 70px;
+        }
+
+        .subbar input[type="color"] {
+            width: 30px;
+            height: 26px;
+            border: none;
+            background: none;
+            padding: 0;
+        }
+
+        #fontStatus {
+            font-size: 11px;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: #444;
+        }
+
+        #canvas-wrap {
+            flex: 1;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            position: relative;
+            background: #121212;
+        }
+
+        canvas {
+            max-width: 100%;
+            max-height: 100%;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="toolbar">
+        <label class="btn">📷 開く<input type="file" id="openImg" accept="image/*"></label>
+        <button class="primary" id="saveBtn">💾 保存</button>
+        <button id="undoBtn" disabled>↩️ 1つ戻る</button>
+        <button id="resetBtn" disabled>🔄 最初から</button>
+        <button class="active" id="modeSelect">👆 移動/選択</button>
+        <button id="modeBlur">💧 手動ぼかし</button>
+        <button id="addText">🔤 文字追加</button>
+        <button id="addMosaic">▦ モザイク</button>
+        <span id="fontStatus">フォント読込中...</span>
+    </div>
+
+    <div class="stampbar" id="stampBar">
+        <span>スタンプ:</span>
+        <label class="btn" style="padding:4px 8px; font-size:12px;">➕ 自作<input type="file" id="createStamp"
+                accept="image/*"></label>
+    </div>
+
+    <div class="subbar">
+        <span>サイズ:</span>
+        <input type="range" id="sizeSlider" min="15" max="300" value="60">
+        <span>フチ:</span>
+        <input type="color" id="strokeColor" value="#000000">
+        <span>文字:</span>
+        <input type="color" id="fillColor" value="#ffffff">
+        <button class="danger" id="deleteBtn">削除</button>
+    </div>
+
+    <div id="canvas-wrap">
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <script>
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('./sw.js').catch(() => { });
+        }
+
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+
+        let origCanvas = document.createElement('canvas');
+        let origCtx = origCanvas.getContext('2d');
+
+        let baseCanvas = document.createElement('canvas');
+        let baseCtx = baseCanvas.getContext('2d');
+
+        let mode = 'select';
+        let brushSize = 40;
+        let items = [];
+        let selectedItem = null;
+        let isDragging = false;
+        let hasMoved = false;
+        let dragOffset = { x: 0, y: 0 };
+
+        let historyStack = [];
+        const MAX_HISTORY = 20;
+
+        const FONT_NAME = '"M PLUS Rounded 1c"';
+        const undoBtn = document.getElementById('undoBtn');
+        const resetBtn = document.getElementById('resetBtn');
+        const stampBar = document.getElementById('stampBar');
+        const fontStatus = document.getElementById('fontStatus');
+
+        // --- Google Fonts 読み込み保証＆状態表示 ---
+        async function ensureFontLoaded() {
+            try {
+                // 日本語サブセットを含めて確実にロードさせるためサンプル文字を指定
+                const loaded = await document.fonts.load(`800 40px ${FONT_NAME}`, 'あア亜OKサンプル');
+                if (loaded.length > 0) {
+                    fontStatus.textContent = '🔤 丸ゴシックOK';
+                    fontStatus.style.background = '#2f855a';
+                    return true;
+                }
+            } catch (e) { }
+            fontStatus.textContent = '⚠️ オフライン(標準フォント)';
+            fontStatus.style.background = '#9b2c2c';
+            return false;
+        }
+
+        // --- デフォルトスタンプ生成 ---
+        function createBuiltInStamp(label, drawFn) {
+            const c = document.createElement('canvas');
+            c.width = c.height = 240;
+            const sCtx = c.getContext('2d');
+            drawFn(sCtx, 120, 120);
+            return { label, canvas: c };
+        }
+
+        function initStamps() {
+            const defaultStamps = [
+                createBuiltInStamp('❤️', (c, cx, cy) => {
+                    c.font = '150px sans-serif';
+                    c.textAlign = 'center'; c.textBaseline = 'middle';
+                    c.lineWidth = 22; c.strokeStyle = '#ffffff'; c.lineJoin = 'round';
+                    c.strokeText('❤️', cx, cy + 8);
+                    c.fillText('❤️', cx, cy + 8);
+                }),
+                createBuiltInStamp('⭐', (c, cx, cy) => {
+                    c.font = '150px sans-serif';
+                    c.textAlign = 'center'; c.textBaseline = 'middle';
+                    c.lineWidth = 22; c.strokeStyle = '#ffffff'; c.lineJoin = 'round';
+                    c.strokeText('⭐', cx, cy + 8);
+                    c.fillText('⭐', cx, cy + 8);
+                }),
+                createBuiltInStamp('OK', (c, cx, cy) => {
+                    c.fillStyle = '#ffffff';
+                    c.beginPath(); c.arc(cx, cy, 108, 0, Math.PI * 2); c.fill();
+                    c.fillStyle = '#2f855a';
+                    c.beginPath(); c.arc(cx, cy, 96, 0, Math.PI * 2); c.fill();
+                    c.fillStyle = '#ffffff';
+                    c.font = `800 88px ${FONT_NAME}, sans-serif`;
+                    c.textAlign = 'center'; c.textBaseline = 'middle';
+                    c.fillText('OK', cx, cy + 4);
+                }),
+                createBuiltInStamp('❗', (c, cx, cy) => {
+                    c.font = '150px sans-serif';
+                    c.textAlign = 'center'; c.textBaseline = 'middle';
+                    c.lineWidth = 22; c.strokeStyle = '#ffffff'; c.lineJoin = 'round';
+                    c.strokeText('❗', cx, cy + 8);
+                    c.fillText('❗', cx, cy + 8);
+                }),
+                createBuiltInStamp('😊', (c, cx, cy) => {
+                    c.font = '150px sans-serif';
+                    c.textAlign = 'center'; c.textBaseline = 'middle';
+                    c.lineWidth = 22; c.strokeStyle = '#ffffff'; c.lineJoin = 'round';
+                    c.strokeText('😊', cx, cy + 8);
+                    c.fillText('😊', cx, cy + 8);
+                }),
+                createBuiltInStamp('🔥', (c, cx, cy) => {
+                    c.font = '150px sans-serif';
+                    c.textAlign = 'center'; c.textBaseline = 'middle';
+                    c.lineWidth = 22; c.strokeStyle = '#ffffff'; c.lineJoin = 'round';
+                    c.strokeText('🔥', cx, cy + 8);
+                    c.fillText('🔥', cx, cy + 8);
+                })
+            ];
+            defaultStamps.forEach(s => addStampButton(s.label, s.canvas));
+        }
+
+        function addStampButton(label, stampCanvas) {
+            const btn = document.createElement('button');
+            btn.className = 'stamp-btn';
+            btn.textContent = label;
+            btn.onclick = () => {
+                if (!baseCanvas.width) return alert('先に「📷 開く」から画像を選んでください。');
+                saveHistory();
+                const item = {
+                    type: 'stamp',
+                    img: stampCanvas,
+                    x: baseCanvas.width / 2,
+                    y: baseCanvas.height / 2,
+                    size: 140
+                };
+                items.push(item);
+                selectItem(item);
+                render();
+            };
+            stampBar.appendChild(btn);
+        }
+
+        // フォント読み込み完了後にスタンプ初期化＆再描画
+        ensureFontLoaded().then(() => {
+            initStamps();
+            render();
+        });
+
+        // --- 履歴管理（Undo / リセット） ---
+        function saveHistory() {
+            if (!baseCanvas.width) return;
+            const baseData = baseCtx.getImageData(0, 0, baseCanvas.width, baseCanvas.height);
+            const itemsCopy = items.map(it => ({ ...it }));
+            historyStack.push({ baseData, items: itemsCopy });
+            if (historyStack.length > MAX_HISTORY) historyStack.shift();
+            updateHistoryButtons();
+        }
+
+        function updateHistoryButtons() {
+            undoBtn.disabled = historyStack.length === 0;
+            resetBtn.disabled = !baseCanvas.width;
+        }
+
+        undoBtn.onclick = () => {
+            if (historyStack.length === 0) return;
+            const prev = historyStack.pop();
+            baseCtx.putImageData(prev.baseData, 0, 0);
+            items = prev.items;
+            selectedItem = null;
+            updateHistoryButtons();
+            render();
+        };
+
+        resetBtn.onclick = () => {
+            if (!baseCanvas.width) return;
+            if (!confirm('編集内容をすべて消去して、最初の画像に戻しますか？')) return;
+            saveHistory();
+            baseCtx.clearRect(0, 0, baseCanvas.width, baseCanvas.height);
+            baseCtx.drawImage(origCanvas, 0, 0);
+            items = [];
+            selectedItem = null;
+            render();
+        };
+
+        // 画像読み込み
+        document.getElementById('openImg').addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            const img = new Image();
+            img.onload = () => {
+                const maxDim = 1600;
+                let w = img.width, h = img.height;
+                if (w > maxDim || h > maxDim) {
+                    const ratio = Math.min(maxDim / w, maxDim / h);
+                    w = Math.round(w * ratio);
+                    h = Math.round(h * ratio);
+                }
+                canvas.width = baseCanvas.width = origCanvas.width = w;
+                canvas.height = baseCanvas.height = origCanvas.height = h;
+
+                origCtx.drawImage(img, 0, 0, w, h);
+                baseCtx.drawImage(img, 0, 0, w, h);
+
+                items = [];
+                selectedItem = null;
+                historyStack = [];
+                updateHistoryButtons();
+                render();
+            };
+            img.src = URL.createObjectURL(file);
+        });
+
+        // モード切替
+        const btnSelect = document.getElementById('modeSelect');
+        const btnBlur = document.getElementById('modeBlur');
+        btnSelect.onclick = () => { mode = 'select'; btnSelect.classList.add('active'); btnBlur.classList.remove('active'); };
+        btnBlur.onclick = () => { mode = 'blur'; btnBlur.classList.add('active'); btnSelect.classList.remove('active'); };
+
+        // テキスト追加（入力文字のグリフも事前にロード保証）
+        document.getElementById('addText').onclick = async () => {
+            if (!baseCanvas.width) return;
+            const text = prompt('表示する文字を入力してください:', 'サンプル文字');
+            if (!text) return;
+
+            try {
+                await document.fonts.load(`800 70px ${FONT_NAME}`, text);
+            } catch (e) { }
+
+            saveHistory();
+            const item = {
+                type: 'text',
+                text,
+                x: baseCanvas.width / 2,
+                y: baseCanvas.height / 2,
+                size: 70,
+                fill: document.getElementById('fillColor').value,
+                stroke: document.getElementById('strokeColor').value
+            };
+            items.push(item);
+            selectItem(item);
+            render();
+        };
+
+        // 自作スタンプ作成＆スタンプバーへ追加
+        document.getElementById('createStamp').addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            const img = new Image();
+            img.onload = () => {
+                const sCanvas = document.createElement('canvas');
+                sCanvas.width = sCanvas.height = 300;
+                const sCtx = sCanvas.getContext('2d');
+
+                sCtx.fillStyle = '#ffffff';
+                sCtx.beginPath();
+                sCtx.arc(150, 150, 148, 0, Math.PI * 2);
+                sCtx.fill();
+
+                sCtx.save();
+                sCtx.beginPath();
+                sCtx.arc(150, 150, 138, 0, Math.PI * 2);
+                sCtx.clip();
+
+                const minSide = Math.min(img.width, img.height);
+                const sx = (img.width - minSide) / 2;
+                const sy = (img.height - minSide) / 2;
+                sCtx.drawImage(img, sx, sy, minSide, minSide, 12, 12, 276, 276);
+                sCtx.restore();
+
+                addStampButton('🖼️自作', sCanvas);
+                alert('自作スタンプをスタンプバーに追加しました！タップして配置できます。');
+            };
+            img.src = URL.createObjectURL(file);
+        });
+
+        // モザイクスタンプ配置
+        document.getElementById('addMosaic').onclick = () => {
+            if (!baseCanvas.width) return;
+            saveHistory();
+            const item = { type: 'mosaic', x: baseCanvas.width / 2, y: baseCanvas.height / 2, size: 140 };
+            items.push(item);
+            selectItem(item);
+            render();
+        };
+
+        // UI連動（サイズ・色・削除）
+        const sizeSlider = document.getElementById('sizeSlider');
+        sizeSlider.addEventListener('pointerdown', () => {
+            if (mode === 'select' && selectedItem) saveHistory();
+        });
+        sizeSlider.oninput = () => {
+            if (mode === 'blur') { brushSize = Number(sizeSlider.value); return; }
+            if (selectedItem) { selectedItem.size = Number(sizeSlider.value); render(); }
+        };
+        document.getElementById('strokeColor').onchange = (e) => {
+            if (selectedItem && selectedItem.type === 'text') {
+                saveHistory();
+                selectedItem.stroke = e.target.value;
+                render();
+            }
+        };
+        document.getElementById('fillColor').onchange = (e) => {
+            if (selectedItem && selectedItem.type === 'text') {
+                saveHistory();
+                selectedItem.fill = e.target.value;
+                render();
+            }
+        };
+        document.getElementById('deleteBtn').onclick = () => {
+            if (!selectedItem) return;
+            saveHistory();
+            items = items.filter(i => i !== selectedItem);
+            selectedItem = null;
+            render();
+        };
+
+        function selectItem(item) {
+            selectedItem = item;
+            if (item) {
+                sizeSlider.value = item.size;
+                if (item.type === 'text') {
+                    document.getElementById('strokeColor').value = item.stroke;
+                    document.getElementById('fillColor').value = item.fill;
+                }
+            }
+        }
+
+        function getPos(e) {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            return {
+                x: (e.clientX - rect.left) * scaleX,
+                y: (e.clientY - rect.top) * scaleY
+            };
+        }
+
+        // アイテムの当たり判定・枠サイズ取得
+        function getItemBounds(it) {
+            if (it.type === 'text') {
+                ctx.save();
+                ctx.font = `800 ${it.size}px ${FONT_NAME}, sans-serif`;
+                const w = Math.max(it.size, ctx.measureText(it.text).width + 24);
+                const h = it.size * 1.25;
+                ctx.restore();
+                return { w, h };
+            }
+            return { w: it.size, h: it.size };
+        }
+
+        canvas.addEventListener('pointerdown', (e) => {
+            if (!baseCanvas.width) return;
+            const pos = getPos(e);
+            isDragging = true;
+            hasMoved = false;
+
+            if (mode === 'blur') {
+                saveHistory();
+                applyBlur(pos.x, pos.y);
+                render();
+            } else {
+                let hit = null;
+                for (let i = items.length - 1; i >= 0; i--) {
+                    const it = items[i];
+                    const { w, h } = getItemBounds(it);
+                    if (Math.abs(pos.x - it.x) <= w / 2 && Math.abs(pos.y - it.y) <= h / 2) {
+                        hit = it;
+                        break;
+                    }
+                }
+                selectItem(hit);
+                if (hit) {
+                    dragOffset.x = pos.x - hit.x;
+                    dragOffset.y = pos.y - hit.y;
+                }
+                render();
+            }
+        });
+
+        canvas.addEventListener('pointermove', (e) => {
+            if (!isDragging || !baseCanvas.width) return;
+            const pos = getPos(e);
+            if (mode === 'blur') {
+                applyBlur(pos.x, pos.y);
+                render();
+            } else if (selectedItem) {
+                if (!hasMoved) {
+                    saveHistory();
+                    hasMoved = true;
+                }
+                selectedItem.x = pos.x - dragOffset.x;
+                selectedItem.y = pos.y - dragOffset.y;
+                render();
+            }
+        });
+
+        window.addEventListener('pointerup', () => {
+            isDragging = false;
+            hasMoved = false;
+        });
+
+        // 手動ぼかし（iOS Safariでも確実に動作する縮小・拡大スムージング方式）
+        function applyBlur(x, y) {
+            const r = brushSize;
+            const sx = Math.max(0, Math.floor(x - r));
+            const sy = Math.max(0, Math.floor(y - r));
+            const sw = Math.min(baseCanvas.width - sx, Math.ceil(r * 2));
+            const sh = Math.min(baseCanvas.height - sy, Math.ceil(r * 2));
+            if (sw <= 0 || sh <= 0) return;
+
+            const scale = 0.08;
+            const tmp = document.createElement('canvas');
+            tmp.width = Math.max(2, Math.floor(sw * scale));
+            tmp.height = Math.max(2, Math.floor(sh * scale));
+            const tCtx = tmp.getContext('2d');
+            tCtx.imageSmoothingEnabled = true;
+            tCtx.drawImage(baseCanvas, sx, sy, sw, sh, 0, 0, tmp.width, tmp.height);
+
+            baseCtx.save();
+            baseCtx.beginPath();
+            baseCtx.arc(x, y, r, 0, Math.PI * 2);
+            baseCtx.clip();
+            baseCtx.imageSmoothingEnabled = true;
+            baseCtx.drawImage(tmp, 0, 0, tmp.width, tmp.height, sx, sy, sw, sh);
+            baseCtx.restore();
+        }
+
+        function render(forSave = false) {
+            if (!baseCanvas.width) return;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(baseCanvas, 0, 0);
+
+            for (const item of items) {
+                const { x, y, size } = item;
+                if (item.type === 'mosaic') {
+                    const half = size / 2;
+                    const sx = Math.max(0, x - half), sy = Math.max(0, y - half);
+                    const sw = Math.min(canvas.width - sx, size), sh = Math.min(canvas.height - sy, size);
+                    if (sw > 0 && sh > 0) {
+                        const block = Math.max(8, Math.floor(size / 10));
+                        const tmp = document.createElement('canvas');
+                        tmp.width = Math.max(1, Math.floor(sw / block));
+                        tmp.height = Math.max(1, Math.floor(sh / block));
+                        tmp.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, tmp.width, tmp.height);
+
+                        ctx.save();
+                        ctx.imageSmoothingEnabled = false;
+                        ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, sx, sy, sw, sh);
+                        ctx.restore();
+                    }
+                } else if (item.type === 'stamp') {
+                    ctx.drawImage(item.img, x - size / 2, y - size / 2, size, size);
+                } else if (item.type === 'text') {
+                    ctx.save();
+                    ctx.font = `800 ${size}px ${FONT_NAME}, sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.lineJoin = 'round';
+                    ctx.lineWidth = Math.max(2, size / 12);
+                    ctx.strokeStyle = item.stroke;
+                    ctx.strokeText(item.text, x, y);
+                    ctx.fillStyle = item.fill;
+                    ctx.fillText(item.text, x, y);
+                    ctx.restore();
+                }
+
+                if (!forSave && item === selectedItem) {
+                    const { w, h } = getItemBounds(item);
+                    ctx.strokeStyle = '#00ff00';
+                    ctx.lineWidth = 3;
+                    ctx.strokeRect(x - w / 2, y - h / 2, w, h);
+                }
+            }
+        }
+
+        document.getElementById('saveBtn').onclick = () => {
+            if (!baseCanvas.width) return;
+            render(true);
+            const link = document.createElement('a');
+            link.download = `edited_${Date.now()}.jpg`;
+            link.href = canvas.toDataURL('image/jpeg', 0.85);
+            link.click();
+            render(false);
+        };
+    </script>
+</body>
+
+</html>
