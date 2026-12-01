@@ -47,9 +47,9 @@
             -webkit-overflow-scrolling: touch;
         }
 
-        .toolbar>*,
-        .stampbar>*,
-        .subbar>* {
+        .toolbar > *,
+        .stampbar > *,
+        .subbar > * {
             flex-shrink: 0;
         }
 
@@ -109,17 +109,23 @@
         }
 
         .subbar input[type="range"] {
-            flex: 1;
-            min-width: 90px;
+            width: 85px;
             touch-action: pan-x;
         }
 
         .subbar input[type="color"] {
-            width: 30px;
-            height: 26px;
+            width: 28px;
+            height: 24px;
             border: none;
             background: none;
             padding: 0;
+        }
+
+        #angleVal {
+            display: inline-block;
+            min-width: 34px;
+            text-align: right;
+            font-variant-numeric: tabular-nums;
         }
 
         #fontStatus {
@@ -156,6 +162,7 @@
         <button class="primary" id="saveBtn">💾 保存</button>
         <button id="undoBtn" disabled>↩️ 1つ戻る</button>
         <button id="resetBtn" disabled>🔄 最初から</button>
+        <button id="rotateImgBtn" disabled>↪️ 画像回転</button>
         <button class="active" id="modeSelect">👆 移動/選択</button>
         <button id="modeBlur">💧 手動ぼかし</button>
         <button id="addText">🔤 文字追加</button>
@@ -172,6 +179,9 @@
     <div class="subbar">
         <span>サイズ:</span>
         <input type="range" id="sizeSlider" min="15" max="400" value="60">
+        <span>角度:</span>
+        <input type="range" id="angleSlider" min="-180" max="180" value="0">
+        <span id="angleVal">0°</span>
         <span>フチ:</span>
         <input type="color" id="strokeColor" value="#000000">
         <span>文字:</span>
@@ -205,11 +215,13 @@
         let hasMoved = false;
         let dragOffset = { x: 0, y: 0 };
 
-        // ピンチ操作用の状態管理
+        // ピンチ拡大縮小＆2本指回転用の状態管理
         let activePointers = new Map();
         let isPinching = false;
         let pinchStartDist = 0;
         let pinchStartSize = 60;
+        let pinchStartAngle = 0;
+        let pinchStartItemAngle = 0;
 
         let historyStack = [];
         const MAX_HISTORY = 20;
@@ -217,9 +229,12 @@
         const FONT_NAME = '"M PLUS Rounded 1c"';
         const undoBtn = document.getElementById('undoBtn');
         const resetBtn = document.getElementById('resetBtn');
+        const rotateImgBtn = document.getElementById('rotateImgBtn');
         const stampBar = document.getElementById('stampBar');
         const fontStatus = document.getElementById('fontStatus');
         const sizeSlider = document.getElementById('sizeSlider');
+        const angleSlider = document.getElementById('angleSlider');
+        const angleVal = document.getElementById('angleVal');
 
         // --- Google Fonts 読み込み保証＆状態表示 ---
         async function ensureFontLoaded() {
@@ -308,7 +323,8 @@
                     img: stampCanvas,
                     x: baseCanvas.width / 2,
                     y: baseCanvas.height / 2,
-                    size: 140
+                    size: 140,
+                    angle: 0
                 };
                 items.push(item);
                 selectItem(item);
@@ -335,11 +351,17 @@
         function updateHistoryButtons() {
             undoBtn.disabled = historyStack.length === 0;
             resetBtn.disabled = !baseCanvas.width;
+            rotateImgBtn.disabled = !baseCanvas.width;
         }
 
         undoBtn.onclick = () => {
             if (historyStack.length === 0) return;
             const prev = historyStack.pop();
+            // 回転によってキャンバス縦横比が変わっていた場合も復元
+            if (canvas.width !== prev.baseData.width || canvas.height !== prev.baseData.height) {
+                canvas.width = baseCanvas.width = prev.baseData.width;
+                canvas.height = baseCanvas.height = prev.baseData.height;
+            }
             baseCtx.putImageData(prev.baseData, 0, 0);
             items = prev.items;
             selectedItem = null;
@@ -351,10 +373,46 @@
             if (!baseCanvas.width) return;
             if (!confirm('編集内容をすべて消去して、最初の画像に戻しますか？')) return;
             saveHistory();
+            canvas.width = baseCanvas.width = origCanvas.width;
+            canvas.height = baseCanvas.height = origCanvas.height;
             baseCtx.clearRect(0, 0, baseCanvas.width, baseCanvas.height);
             baseCtx.drawImage(origCanvas, 0, 0);
             items = [];
             selectedItem = null;
+            render();
+        };
+
+        // --- 画像全体の90度回転（時計回り） ---
+        rotateImgBtn.onclick = () => {
+            if (!baseCanvas.width) return;
+            saveHistory();
+
+            const oldW = baseCanvas.width;
+            const oldH = baseCanvas.height;
+            const newW = oldH;
+            const newH = oldW;
+
+            const temp = document.createElement('canvas');
+            temp.width = newW;
+            temp.height = newH;
+            const tCtx = temp.getContext('2d');
+            tCtx.translate(newW / 2, newH / 2);
+            tCtx.rotate(Math.PI / 2);
+            tCtx.drawImage(baseCanvas, -oldW / 2, -oldH / 2);
+
+            canvas.width = baseCanvas.width = newW;
+            canvas.height = baseCanvas.height = newH;
+            baseCtx.drawImage(temp, 0, 0);
+
+            // 配置済みアイテムも画像に合わせて90度回転・座標変換
+            for (const it of items) {
+                const oldX = it.x;
+                const oldY = it.y;
+                it.x = oldH - oldY;
+                it.y = oldX;
+                it.angle = normalizeAngle((it.angle || 0) + 90);
+            }
+            if (selectedItem) selectItem(selectedItem);
             render();
         };
 
@@ -409,6 +467,7 @@
                 x: baseCanvas.width / 2,
                 y: baseCanvas.height / 2,
                 size: 70,
+                angle: 0,
                 fill: document.getElementById('fillColor').value,
                 stroke: document.getElementById('strokeColor').value
             };
@@ -453,13 +512,18 @@
         document.getElementById('addMosaic').onclick = () => {
             if (!baseCanvas.width) return;
             saveHistory();
-            const item = { type: 'mosaic', x: baseCanvas.width / 2, y: baseCanvas.height / 2, size: 140 };
+            const item = { type: 'mosaic', x: baseCanvas.width / 2, y: baseCanvas.height / 2, size: 140, angle: 0 };
             items.push(item);
             selectItem(item);
             render();
         };
 
-        // UI連動（サイズ・色・削除）
+        function normalizeAngle(deg) {
+            let a = ((deg + 180) % 360 + 360) % 360 - 180;
+            return Math.round(a);
+        }
+
+        // UI連動（サイズ・角度・色・削除）
         sizeSlider.addEventListener('pointerdown', () => {
             if (mode === 'select' && selectedItem) saveHistory();
         });
@@ -467,6 +531,19 @@
             if (mode === 'blur') { brushSize = Number(sizeSlider.value); return; }
             if (selectedItem) { selectedItem.size = Number(sizeSlider.value); render(); }
         };
+
+        angleSlider.addEventListener('pointerdown', () => {
+            if (mode === 'select' && selectedItem) saveHistory();
+        });
+        angleSlider.oninput = () => {
+            const deg = Number(angleSlider.value);
+            angleVal.textContent = `${deg}°`;
+            if (selectedItem) {
+                selectedItem.angle = deg;
+                render();
+            }
+        };
+
         document.getElementById('strokeColor').onchange = (e) => {
             if (selectedItem && selectedItem.type === 'text') {
                 saveHistory();
@@ -493,6 +570,9 @@
             selectedItem = item;
             if (item) {
                 sizeSlider.value = Math.min(400, Math.max(15, Math.round(item.size)));
+                const deg = Math.round(item.angle || 0);
+                angleSlider.value = deg;
+                angleVal.textContent = `${deg}°`;
                 if (item.type === 'text') {
                     document.getElementById('strokeColor').value = item.stroke;
                     document.getElementById('fillColor').value = item.fill;
@@ -522,6 +602,17 @@
             return { w: it.size, h: it.size };
         }
 
+        // 回転を考慮した当たり判定
+        function hitTest(it, px, py) {
+            const { w, h } = getItemBounds(it);
+            const rad = -((it.angle || 0) * Math.PI) / 180;
+            const dx = px - it.x;
+            const dy = py - it.y;
+            const localX = dx * Math.cos(rad) - dy * Math.sin(rad);
+            const localY = dx * Math.sin(rad) + dy * Math.cos(rad);
+            return Math.abs(localX) <= w / 2 && Math.abs(localY) <= h / 2;
+        }
+
         function getPinchDistance(p1, p2) {
             return Math.hypot(p1.x - p2.x, p1.y - p2.y);
         }
@@ -530,24 +621,25 @@
             return { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
         }
 
-        // --- タッチ／ポインター操作（1本指移動＆2本指ピンチイン・ピンチアウト） ---
+        function getPinchAngle(p1, p2) {
+            return (Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI;
+        }
+
+        // --- タッチ／ポインター操作（1本指移動＆2本指ピンチ拡大縮小・回転） ---
         canvas.addEventListener('pointerdown', (e) => {
             if (!baseCanvas.width) return;
             canvas.setPointerCapture(e.pointerId);
             const pos = getPos(e);
             activePointers.set(e.pointerId, pos);
 
-            // 2本指になった場合：ピンチ拡大縮小開始
+            // 2本指になった場合：ピンチ拡大縮小＆角度回転開始
             if (activePointers.size === 2 && mode === 'select') {
                 const pts = Array.from(activePointers.values());
-                // アイテム未選択なら2本指の中心付近にあるアイテムを自動選択
                 if (!selectedItem) {
                     const center = getPinchCenter(pts[0], pts[1]);
                     for (let i = items.length - 1; i >= 0; i--) {
-                        const it = items[i];
-                        const { w, h } = getItemBounds(it);
-                        if (Math.abs(center.x - it.x) <= w / 2 && Math.abs(center.y - it.y) <= h / 2) {
-                            selectItem(it);
+                        if (hitTest(items[i], center.x, center.y)) {
+                            selectItem(items[i]);
                             break;
                         }
                     }
@@ -557,6 +649,9 @@
                     isDragging = false;
                     pinchStartDist = Math.max(10, getPinchDistance(pts[0], pts[1]));
                     pinchStartSize = selectedItem.size;
+                    pinchStartAngle = getPinchAngle(pts[0], pts[1]);
+                    pinchStartItemAngle = selectedItem.angle || 0;
+
                     const center = getPinchCenter(pts[0], pts[1]);
                     dragOffset.x = center.x - selectedItem.x;
                     dragOffset.y = center.y - selectedItem.y;
@@ -577,10 +672,8 @@
             } else {
                 let hit = null;
                 for (let i = items.length - 1; i >= 0; i--) {
-                    const it = items[i];
-                    const { w, h } = getItemBounds(it);
-                    if (Math.abs(pos.x - it.x) <= w / 2 && Math.abs(pos.y - it.y) <= h / 2) {
-                        hit = it;
+                    if (hitTest(items[i], pos.x, pos.y)) {
+                        hit = items[i];
                         break;
                     }
                 }
@@ -598,7 +691,7 @@
             const pos = getPos(e);
             activePointers.set(e.pointerId, pos);
 
-            // ピンチイン／ピンチアウト中
+            // ピンチイン／ピンチアウト＆回転中
             if (isPinching && activePointers.size >= 2 && selectedItem) {
                 const pts = Array.from(activePointers.values());
                 const currentDist = getPinchDistance(pts[0], pts[1]);
@@ -606,6 +699,14 @@
                 const newSize = Math.min(600, Math.max(15, Math.round(pinchStartSize * scale)));
                 selectedItem.size = newSize;
                 sizeSlider.value = Math.min(400, newSize);
+
+                // 2本指のひねり角度を反映
+                const currentAngle = getPinchAngle(pts[0], pts[1]);
+                const diffAngle = currentAngle - pinchStartAngle;
+                const newAngle = normalizeAngle(pinchStartItemAngle + diffAngle);
+                selectedItem.angle = newAngle;
+                angleSlider.value = newAngle;
+                angleVal.textContent = `${newAngle}°`;
 
                 // 2本指の中心に合わせて位置も追従
                 const center = getPinchCenter(pts[0], pts[1]);
@@ -678,7 +779,10 @@
 
             for (const item of items) {
                 const { x, y, size } = item;
+                const rad = ((item.angle || 0) * Math.PI) / 180;
+
                 if (item.type === 'mosaic') {
+                    // モザイクは現在のキャンバス下地からピクセルサンプリングして回転描画
                     const half = size / 2;
                     const sx = Math.max(0, x - half), sy = Math.max(0, y - half);
                     const sw = Math.min(canvas.width - sx, size), sh = Math.min(canvas.height - sy, size);
@@ -690,31 +794,44 @@
                         tmp.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, tmp.width, tmp.height);
 
                         ctx.save();
+                        ctx.translate(x, y);
+                        ctx.rotate(rad);
                         ctx.imageSmoothingEnabled = false;
-                        ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, sx, sy, sw, sh);
+                        ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, -size / 2, -size / 2, size, size);
                         ctx.restore();
                     }
                 } else if (item.type === 'stamp') {
-                    ctx.drawImage(item.img, x - size / 2, y - size / 2, size, size);
+                    ctx.save();
+                    ctx.translate(x, y);
+                    ctx.rotate(rad);
+                    ctx.drawImage(item.img, -size / 2, -size / 2, size, size);
+                    ctx.restore();
                 } else if (item.type === 'text') {
                     ctx.save();
+                    ctx.translate(x, y);
+                    ctx.rotate(rad);
                     ctx.font = `800 ${size}px ${FONT_NAME}, sans-serif`;
                     ctx.textAlign = 'center';
                     ctx.textBaseline = 'middle';
                     ctx.lineJoin = 'round';
                     ctx.lineWidth = Math.max(2, size / 12);
                     ctx.strokeStyle = item.stroke;
-                    ctx.strokeText(item.text, x, y);
+                    ctx.strokeText(item.text, 0, 0);
                     ctx.fillStyle = item.fill;
-                    ctx.fillText(item.text, x, y);
+                    ctx.fillText(item.text, 0, 0);
                     ctx.restore();
                 }
 
+                // 選択枠（回転追従）
                 if (!forSave && item === selectedItem) {
                     const { w, h } = getItemBounds(item);
+                    ctx.save();
+                    ctx.translate(x, y);
+                    ctx.rotate(rad);
                     ctx.strokeStyle = '#00ff00';
                     ctx.lineWidth = 3;
-                    ctx.strokeRect(x - w / 2, y - h / 2, w, h);
+                    ctx.strokeRect(-w / 2, -h / 2, w, h);
+                    ctx.restore();
                 }
             }
         }
