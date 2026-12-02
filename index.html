@@ -45,6 +45,7 @@
             align-items: center;
             touch-action: pan-x;
             -webkit-overflow-scrolling: touch;
+            z-index: 10;
         }
 
         .toolbar > *,
@@ -151,6 +152,8 @@
             max-height: 100%;
             box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
             touch-action: none;
+            transform-origin: center center;
+            will-change: transform;
         }
     </style>
 </head>
@@ -162,9 +165,11 @@
         <button class="primary" id="saveBtn">💾 保存</button>
         <button id="undoBtn" disabled>↩️ 1つ戻る</button>
         <button id="resetBtn" disabled>🔄 最初から</button>
-        <button id="rotateImgBtn" disabled>↪️ 画像回転</button>
         <button class="active" id="modeSelect">👆 移動/選択</button>
+        <button id="modeZoom">🔍 画面ズーム</button>
+        <button id="zoomResetBtn">100%</button>
         <button id="modeBlur">💧 手動ぼかし</button>
+        <button id="rotateImgBtn" disabled>↪️ 画像回転</button>
         <button id="addText">🔤 文字追加</button>
         <button id="addMosaic">▦ モザイク</button>
         <span id="fontStatus">フォント読込中...</span>
@@ -198,6 +203,7 @@
             navigator.serviceWorker.register('./sw.js').catch(() => { });
         }
 
+        const canvasWrap = document.getElementById('canvas-wrap');
         const canvas = document.getElementById('canvas');
         const ctx = canvas.getContext('2d');
 
@@ -207,7 +213,7 @@
         let baseCanvas = document.createElement('canvas');
         let baseCtx = baseCanvas.getContext('2d');
 
-        let mode = 'select';
+        let mode = 'select'; // 'select' | 'zoom' | 'blur'
         let brushSize = 40;
         let items = [];
         let selectedItem = null;
@@ -215,7 +221,17 @@
         let hasMoved = false;
         let dragOffset = { x: 0, y: 0 };
 
-        // ピンチ拡大縮小＆2本指回転用の状態管理
+        // 画面（ビュー）のズーム・パン状態
+        let viewScale = 1;
+        let viewPanX = 0;
+        let viewPanY = 0;
+        let panStart = { x: 0, y: 0 };
+        let viewPinchStartDist = 0;
+        let viewPinchStartScale = 1;
+        let viewPinchStartPan = { x: 0, y: 0 };
+        let viewPinchStartCenter = { x: 0, y: 0 };
+
+        // アイテムのピンチ拡大縮小＆2本指回転用の状態管理
         let activePointers = new Map();
         let isPinching = false;
         let pinchStartDist = 0;
@@ -230,11 +246,27 @@
         const undoBtn = document.getElementById('undoBtn');
         const resetBtn = document.getElementById('resetBtn');
         const rotateImgBtn = document.getElementById('rotateImgBtn');
+        const zoomResetBtn = document.getElementById('zoomResetBtn');
         const stampBar = document.getElementById('stampBar');
         const fontStatus = document.getElementById('fontStatus');
         const sizeSlider = document.getElementById('sizeSlider');
         const angleSlider = document.getElementById('angleSlider');
         const angleVal = document.getElementById('angleVal');
+
+        // --- ビュー（キャンバス表示倍率・位置）の更新 ---
+        function updateViewTransform() {
+            canvas.style.transform = `translate(${viewPanX}px, ${viewPanY}px) scale(${viewScale})`;
+            zoomResetBtn.textContent = `${Math.round(viewScale * 100)}%`;
+        }
+
+        function resetView() {
+            viewScale = 1;
+            viewPanX = 0;
+            viewPanY = 0;
+            updateViewTransform();
+        }
+
+        zoomResetBtn.onclick = resetView;
 
         // --- Google Fonts 読み込み保証＆状態表示 ---
         async function ensureFontLoaded() {
@@ -311,6 +343,19 @@
             defaultStamps.forEach(s => addStampButton(s.label, s.canvas));
         }
 
+        // 現在の画面ズームで中央に見えているキャンバス座標を取得
+        function getVisibleCanvasCenter() {
+            const wrapRect = canvasWrap.getBoundingClientRect();
+            const canvasRect = canvas.getBoundingClientRect();
+            const centerScreenX = wrapRect.left + wrapRect.width / 2;
+            const centerScreenY = wrapRect.top + wrapRect.height / 2;
+            const scaleX = canvas.width / canvasRect.width;
+            const scaleY = canvas.height / canvasRect.height;
+            const cx = Math.min(canvas.width, Math.max(0, (centerScreenX - canvasRect.left) * scaleX));
+            const cy = Math.min(canvas.height, Math.max(0, (centerScreenY - canvasRect.top) * scaleY));
+            return { x: cx, y: cy };
+        }
+
         function addStampButton(label, stampCanvas) {
             const btn = document.createElement('button');
             btn.className = 'stamp-btn';
@@ -318,16 +363,18 @@
             btn.onclick = () => {
                 if (!baseCanvas.width) return alert('先に「📷 開く」から画像を選んでください。');
                 saveHistory();
+                const center = getVisibleCanvasCenter();
                 const item = {
                     type: 'stamp',
                     img: stampCanvas,
-                    x: baseCanvas.width / 2,
-                    y: baseCanvas.height / 2,
-                    size: 140,
+                    x: center.x,
+                    y: center.y,
+                    size: Math.round(140 / Math.sqrt(viewScale)),
                     angle: 0
                 };
                 items.push(item);
                 selectItem(item);
+                setMode('select');
                 render();
             };
             stampBar.appendChild(btn);
@@ -357,7 +404,6 @@
         undoBtn.onclick = () => {
             if (historyStack.length === 0) return;
             const prev = historyStack.pop();
-            // 回転によってキャンバス縦横比が変わっていた場合も復元
             if (canvas.width !== prev.baseData.width || canvas.height !== prev.baseData.height) {
                 canvas.width = baseCanvas.width = prev.baseData.width;
                 canvas.height = baseCanvas.height = prev.baseData.height;
@@ -379,6 +425,7 @@
             baseCtx.drawImage(origCanvas, 0, 0);
             items = [];
             selectedItem = null;
+            resetView();
             render();
         };
 
@@ -404,7 +451,6 @@
             canvas.height = baseCanvas.height = newH;
             baseCtx.drawImage(temp, 0, 0);
 
-            // 配置済みアイテムも画像に合わせて90度回転・座標変換
             for (const it of items) {
                 const oldX = it.x;
                 const oldY = it.y;
@@ -412,6 +458,7 @@
                 it.y = oldX;
                 it.angle = normalizeAngle((it.angle || 0) + 90);
             }
+            resetView();
             if (selectedItem) selectItem(selectedItem);
             render();
         };
@@ -438,6 +485,7 @@
                 items = [];
                 selectedItem = null;
                 historyStack = [];
+                resetView();
                 updateHistoryButtons();
                 render();
             };
@@ -446,9 +494,19 @@
 
         // モード切替
         const btnSelect = document.getElementById('modeSelect');
+        const btnZoom = document.getElementById('modeZoom');
         const btnBlur = document.getElementById('modeBlur');
-        btnSelect.onclick = () => { mode = 'select'; btnSelect.classList.add('active'); btnBlur.classList.remove('active'); };
-        btnBlur.onclick = () => { mode = 'blur'; btnBlur.classList.add('active'); btnSelect.classList.remove('active'); };
+
+        function setMode(newMode) {
+            mode = newMode;
+            btnSelect.classList.toggle('active', mode === 'select');
+            btnZoom.classList.toggle('active', mode === 'zoom');
+            btnBlur.classList.toggle('active', mode === 'blur');
+        }
+
+        btnSelect.onclick = () => setMode('select');
+        btnZoom.onclick = () => setMode('zoom');
+        btnBlur.onclick = () => setMode('blur');
 
         // テキスト追加
         document.getElementById('addText').onclick = async () => {
@@ -461,18 +519,20 @@
             } catch (e) { }
 
             saveHistory();
+            const center = getVisibleCanvasCenter();
             const item = {
                 type: 'text',
                 text,
-                x: baseCanvas.width / 2,
-                y: baseCanvas.height / 2,
-                size: 70,
+                x: center.x,
+                y: center.y,
+                size: Math.round(70 / Math.sqrt(viewScale)),
                 angle: 0,
                 fill: document.getElementById('fillColor').value,
                 stroke: document.getElementById('strokeColor').value
             };
             items.push(item);
             selectItem(item);
+            setMode('select');
             render();
         };
 
@@ -512,9 +572,17 @@
         document.getElementById('addMosaic').onclick = () => {
             if (!baseCanvas.width) return;
             saveHistory();
-            const item = { type: 'mosaic', x: baseCanvas.width / 2, y: baseCanvas.height / 2, size: 140, angle: 0 };
+            const center = getVisibleCanvasCenter();
+            const item = {
+                type: 'mosaic',
+                x: center.x,
+                y: center.y,
+                size: Math.round(140 / Math.sqrt(viewScale)),
+                angle: 0
+            };
             items.push(item);
             selectItem(item);
+            setMode('select');
             render();
         };
 
@@ -580,13 +648,14 @@
             }
         }
 
-        function getPos(e) {
+        // スクリーン座標 → キャンバス内部ピクセル座標への変換（ズーム中も正確に一致）
+        function screenToCanvasPos(clientX, clientY) {
             const rect = canvas.getBoundingClientRect();
             const scaleX = canvas.width / rect.width;
             const scaleY = canvas.height / rect.height;
             return {
-                x: (e.clientX - rect.left) * scaleX,
-                y: (e.clientY - rect.top) * scaleY
+                x: (clientX - rect.left) * scaleX,
+                y: (clientY - rect.top) * scaleY
             };
         }
 
@@ -602,7 +671,6 @@
             return { w: it.size, h: it.size };
         }
 
-        // 回転を考慮した当たり判定
         function hitTest(it, px, py) {
             const { w, h } = getItemBounds(it);
             const rad = -((it.angle || 0) * Math.PI) / 180;
@@ -625,18 +693,39 @@
             return (Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI;
         }
 
-        // --- タッチ／ポインター操作（1本指移動＆2本指ピンチ拡大縮小・回転） ---
-        canvas.addEventListener('pointerdown', (e) => {
+        // --- タッチ／ポインター操作（画面ズームモード＆アイテム操作モード） ---
+        canvasWrap.addEventListener('pointerdown', (e) => {
             if (!baseCanvas.width) return;
-            canvas.setPointerCapture(e.pointerId);
-            const pos = getPos(e);
-            activePointers.set(e.pointerId, pos);
+            canvasWrap.setPointerCapture(e.pointerId);
+            activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-            // 2本指になった場合：ピンチ拡大縮小＆角度回転開始
+            // 【モード1：画面ズーム＆パン移動】
+            if (mode === 'zoom') {
+                if (activePointers.size === 2) {
+                    const pts = Array.from(activePointers.values());
+                    isPinching = true;
+                    isDragging = false;
+                    viewPinchStartDist = Math.max(10, getPinchDistance(pts[0], pts[1]));
+                    viewPinchStartScale = viewScale;
+                    viewPinchStartPan = { x: viewPanX, y: viewPanY };
+                    viewPinchStartCenter = getPinchCenter(pts[0], pts[1]);
+                } else if (activePointers.size === 1) {
+                    isDragging = true;
+                    panStart = { x: e.clientX - viewPanX, y: e.clientY - viewPanY };
+                }
+                return;
+            }
+
+            // 【モード2：アイテム選択・移動・ピンチ／ぼかし】
+            const pos = screenToCanvasPos(e.clientX, e.clientY);
+
             if (activePointers.size === 2 && mode === 'select') {
-                const pts = Array.from(activePointers.values());
+                const ptsScreen = Array.from(activePointers.values());
+                const p0 = screenToCanvasPos(ptsScreen[0].x, ptsScreen[0].y);
+                const p1 = screenToCanvasPos(ptsScreen[1].x, ptsScreen[1].y);
+
                 if (!selectedItem) {
-                    const center = getPinchCenter(pts[0], pts[1]);
+                    const center = getPinchCenter(p0, p1);
                     for (let i = items.length - 1; i >= 0; i--) {
                         if (hitTest(items[i], center.x, center.y)) {
                             selectItem(items[i]);
@@ -647,12 +736,12 @@
                 if (selectedItem) {
                     isPinching = true;
                     isDragging = false;
-                    pinchStartDist = Math.max(10, getPinchDistance(pts[0], pts[1]));
+                    pinchStartDist = Math.max(10, getPinchDistance(p0, p1));
                     pinchStartSize = selectedItem.size;
-                    pinchStartAngle = getPinchAngle(pts[0], pts[1]);
+                    pinchStartAngle = getPinchAngle(p0, p1);
                     pinchStartItemAngle = selectedItem.angle || 0;
 
-                    const center = getPinchCenter(pts[0], pts[1]);
+                    const center = getPinchCenter(p0, p1);
                     dragOffset.x = center.x - selectedItem.x;
                     dragOffset.y = center.y - selectedItem.y;
                     saveHistory();
@@ -661,7 +750,6 @@
                 return;
             }
 
-            // 1本指の操作
             isDragging = true;
             hasMoved = false;
 
@@ -686,30 +774,50 @@
             }
         });
 
-        canvas.addEventListener('pointermove', (e) => {
+        canvasWrap.addEventListener('pointermove', (e) => {
             if (!baseCanvas.width || !activePointers.has(e.pointerId)) return;
-            const pos = getPos(e);
-            activePointers.set(e.pointerId, pos);
+            activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-            // ピンチイン／ピンチアウト＆回転中
+            // 【画面ズームモード中のピンチ拡大縮小＆パン】
+            if (mode === 'zoom') {
+                if (isPinching && activePointers.size >= 2) {
+                    const pts = Array.from(activePointers.values());
+                    const currentDist = getPinchDistance(pts[0], pts[1]);
+                    const newScale = Math.min(6, Math.max(0.8, viewPinchStartScale * (currentDist / viewPinchStartDist)));
+                    const center = getPinchCenter(pts[0], pts[1]);
+
+                    viewScale = newScale;
+                    viewPanX = viewPinchStartPan.x + (center.x - viewPinchStartCenter.x);
+                    viewPanY = viewPinchStartPan.y + (center.y - viewPinchStartCenter.y);
+                    updateViewTransform();
+                } else if (isDragging && activePointers.size === 1) {
+                    viewPanX = e.clientX - panStart.x;
+                    viewPanY = e.clientY - panStart.y;
+                    updateViewTransform();
+                }
+                return;
+            }
+
+            // 【アイテムのピンチ拡大縮小＆回転】
             if (isPinching && activePointers.size >= 2 && selectedItem) {
-                const pts = Array.from(activePointers.values());
-                const currentDist = getPinchDistance(pts[0], pts[1]);
+                const ptsScreen = Array.from(activePointers.values());
+                const p0 = screenToCanvasPos(ptsScreen[0].x, ptsScreen[0].y);
+                const p1 = screenToCanvasPos(ptsScreen[1].x, ptsScreen[1].y);
+
+                const currentDist = getPinchDistance(p0, p1);
                 const scale = currentDist / pinchStartDist;
                 const newSize = Math.min(600, Math.max(15, Math.round(pinchStartSize * scale)));
                 selectedItem.size = newSize;
                 sizeSlider.value = Math.min(400, newSize);
 
-                // 2本指のひねり角度を反映
-                const currentAngle = getPinchAngle(pts[0], pts[1]);
+                const currentAngle = getPinchAngle(p0, p1);
                 const diffAngle = currentAngle - pinchStartAngle;
                 const newAngle = normalizeAngle(pinchStartItemAngle + diffAngle);
                 selectedItem.angle = newAngle;
                 angleSlider.value = newAngle;
                 angleVal.textContent = `${newAngle}°`;
 
-                // 2本指の中心に合わせて位置も追従
-                const center = getPinchCenter(pts[0], pts[1]);
+                const center = getPinchCenter(p0, p1);
                 selectedItem.x = center.x - dragOffset.x;
                 selectedItem.y = center.y - dragOffset.y;
 
@@ -718,6 +826,8 @@
             }
 
             if (!isDragging) return;
+            const pos = screenToCanvasPos(e.clientX, e.clientY);
+
             if (mode === 'blur') {
                 applyBlur(pos.x, pos.y);
                 render();
@@ -743,8 +853,17 @@
             }
         }
 
-        canvas.addEventListener('pointerup', handlePointerUp);
-        canvas.addEventListener('pointercancel', handlePointerUp);
+        canvasWrap.addEventListener('pointerup', handlePointerUp);
+        canvasWrap.addEventListener('pointercancel', handlePointerUp);
+
+        // PCブラウザ用（マウスホイールでの画面ズーム）
+        canvasWrap.addEventListener('wheel', (e) => {
+            if (!baseCanvas.width) return;
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 1.12 : 0.9;
+            viewScale = Math.min(6, Math.max(0.8, viewScale * delta));
+            updateViewTransform();
+        }, { passive: false });
 
         // 手動ぼかし
         function applyBlur(x, y) {
@@ -782,7 +901,6 @@
                 const rad = ((item.angle || 0) * Math.PI) / 180;
 
                 if (item.type === 'mosaic') {
-                    // モザイクは現在のキャンバス下地からピクセルサンプリングして回転描画
                     const half = size / 2;
                     const sx = Math.max(0, x - half), sy = Math.max(0, y - half);
                     const sw = Math.min(canvas.width - sx, size), sh = Math.min(canvas.height - sy, size);
@@ -822,14 +940,14 @@
                     ctx.restore();
                 }
 
-                // 選択枠（回転追従）
+                // 選択枠（ズーム倍率に合わせて線の太さを自動補正）
                 if (!forSave && item === selectedItem) {
                     const { w, h } = getItemBounds(item);
                     ctx.save();
                     ctx.translate(x, y);
                     ctx.rotate(rad);
                     ctx.strokeStyle = '#00ff00';
-                    ctx.lineWidth = 3;
+                    ctx.lineWidth = Math.max(1.5, 3 / viewScale);
                     ctx.strokeRect(-w / 2, -h / 2, w, h);
                     ctx.restore();
                 }
