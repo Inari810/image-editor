@@ -75,6 +75,39 @@
             padding: 4px 9px;
             font-size: 16px;
             background: #333;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        button.stamp-btn img {
+            width: 22px;
+            height: 22px;
+            border-radius: 50%;
+            object-fit: cover;
+        }
+
+        .custom-stamp-wrap {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+        }
+
+        .custom-stamp-del {
+            position: absolute;
+            top: -5px;
+            right: -5px;
+            width: 16px;
+            height: 16px;
+            border-radius: 50%;
+            background: #e53e3e;
+            color: #fff;
+            border: none;
+            font-size: 10px;
+            line-height: 16px;
+            text-align: center;
+            padding: 0;
+            cursor: pointer;
         }
 
         button:disabled {
@@ -155,6 +188,55 @@
             transform-origin: center center;
             will-change: transform;
         }
+
+        /* 改行対応テキスト入力モーダル */
+        #textModal {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.72);
+            z-index: 100;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+        }
+
+        #textModal.open {
+            display: flex;
+        }
+
+        .modal-card {
+            background: #2c2c2c;
+            border: 1px solid #555;
+            border-radius: 10px;
+            padding: 14px;
+            width: 100%;
+            max-width: 400px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .modal-card textarea {
+            width: 100%;
+            height: 110px;
+            background: #1a1a1a;
+            color: #fff;
+            border: 1px solid #555;
+            border-radius: 6px;
+            padding: 8px;
+            font-size: 15px;
+            font-family: inherit;
+            resize: none;
+            user-select: text;
+            -webkit-user-select: text;
+        }
+
+        .modal-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+        }
     </style>
 </head>
 
@@ -182,6 +264,7 @@
     </div>
 
     <div class="subbar">
+        <button id="editTextBtn" style="display:none; background:#2b6cb0; border-color:#63b3ed;">✏️ 編集</button>
         <span>サイズ:</span>
         <input type="range" id="sizeSlider" min="15" max="400" value="60">
         <span>角度:</span>
@@ -196,6 +279,18 @@
 
     <div id="canvas-wrap">
         <canvas id="canvas"></canvas>
+    </div>
+
+    <!-- 複数行（改行対応）テキスト入力・再編集モーダル -->
+    <div id="textModal">
+        <div class="modal-card">
+            <div id="textModalTitle" style="font-size:13px; font-weight:bold;">文字を入力（Enterで改行）</div>
+            <textarea id="textModalInput" placeholder="ここに文字を入力..."></textarea>
+            <div class="modal-actions">
+                <button id="textModalCancel">キャンセル</button>
+                <button class="primary" id="textModalOk">決定</button>
+            </div>
+        </div>
     </div>
 
     <script>
@@ -241,6 +336,7 @@
 
         let historyStack = [];
         const MAX_HISTORY = 20;
+        const CUSTOM_STAMPS_KEY = 'light_img_editor_custom_stamps_v1';
 
         const FONT_NAME = '"M PLUS Rounded 1c"';
         const undoBtn = document.getElementById('undoBtn');
@@ -252,6 +348,15 @@
         const sizeSlider = document.getElementById('sizeSlider');
         const angleSlider = document.getElementById('angleSlider');
         const angleVal = document.getElementById('angleVal');
+        const editTextBtn = document.getElementById('editTextBtn');
+
+        // テキスト入力モーダル要素
+        const textModal = document.getElementById('textModal');
+        const textModalTitle = document.getElementById('textModalTitle');
+        const textModalInput = document.getElementById('textModalInput');
+        const textModalCancel = document.getElementById('textModalCancel');
+        const textModalOk = document.getElementById('textModalOk');
+        let editingTargetItem = null;
 
         // --- ビュー（キャンバス表示倍率・位置）の更新 ---
         function updateViewTransform() {
@@ -283,7 +388,7 @@
             return false;
         }
 
-        // --- デフォルトスタンプ生成 ---
+        // --- デフォルト＆自作スタンプ管理 ---
         function createBuiltInStamp(label, drawFn) {
             const c = document.createElement('canvas');
             c.width = c.height = 240;
@@ -341,9 +446,9 @@
                 })
             ];
             defaultStamps.forEach(s => addStampButton(s.label, s.canvas));
+            loadSavedCustomStamps();
         }
 
-        // 現在の画面ズームで中央に見えているキャンバス座標を取得
         function getVisibleCanvasCenter() {
             const wrapRect = canvasWrap.getBoundingClientRect();
             const canvasRect = canvas.getBoundingClientRect();
@@ -356,28 +461,97 @@
             return { x: cx, y: cy };
         }
 
+        function placeStamp(stampCanvas) {
+            if (!baseCanvas.width) return alert('先に「📷 開く」から画像を選んでください。');
+            saveHistory();
+            const center = getVisibleCanvasCenter();
+            const item = {
+                type: 'stamp',
+                img: stampCanvas,
+                x: center.x,
+                y: center.y,
+                size: Math.round(140 / Math.sqrt(viewScale)),
+                angle: 0
+            };
+            items.push(item);
+            selectItem(item);
+            setMode('select');
+            render();
+        }
+
         function addStampButton(label, stampCanvas) {
             const btn = document.createElement('button');
             btn.className = 'stamp-btn';
             btn.textContent = label;
-            btn.onclick = () => {
-                if (!baseCanvas.width) return alert('先に「📷 開く」から画像を選んでください。');
-                saveHistory();
-                const center = getVisibleCanvasCenter();
-                const item = {
-                    type: 'stamp',
-                    img: stampCanvas,
-                    x: center.x,
-                    y: center.y,
-                    size: Math.round(140 / Math.sqrt(viewScale)),
-                    angle: 0
-                };
-                items.push(item);
-                selectItem(item);
-                setMode('select');
-                render();
-            };
+            btn.onclick = () => placeStamp(stampCanvas);
             stampBar.appendChild(btn);
+        }
+
+        // 自作スタンプをスタンプバーに追加（削除ボタン付き・永続化対応）
+        function addCustomStampButton(stampObj, stampCanvas) {
+            const wrap = document.createElement('div');
+            wrap.className = 'custom-stamp-wrap';
+
+            const btn = document.createElement('button');
+            btn.className = 'stamp-btn';
+            const thumb = document.createElement('img');
+            thumb.src = stampObj.dataUrl;
+            btn.appendChild(thumb);
+            btn.onclick = () => placeStamp(stampCanvas);
+
+            const delBtn = document.createElement('button');
+            delBtn.className = 'custom-stamp-del';
+            delBtn.textContent = '×';
+            delBtn.title = 'この自作スタンプを削除';
+            delBtn.onclick = (e) => {
+                e.stopPropagation();
+                if (!confirm('保存済みの自作スタンプを削除しますか？')) return;
+                removeCustomStampFromStorage(stampObj.id);
+                wrap.remove();
+            };
+
+            wrap.appendChild(btn);
+            wrap.appendChild(delBtn);
+            stampBar.appendChild(wrap);
+        }
+
+        function getSavedCustomStamps() {
+            try {
+                return JSON.parse(localStorage.getItem(CUSTOM_STAMPS_KEY) || '[]');
+            } catch (e) {
+                return [];
+            }
+        }
+
+        function saveCustomStampToStorage(stampObj) {
+            const list = getSavedCustomStamps();
+            list.push(stampObj);
+            try {
+                localStorage.setItem(CUSTOM_STAMPS_KEY, JSON.stringify(list));
+            } catch (e) {
+                alert('ブラウザの保存容量がいっぱいのため永続化できませんでした（今回の編集中は使用できます）。');
+            }
+        }
+
+        function removeCustomStampFromStorage(id) {
+            const list = getSavedCustomStamps().filter(s => s.id !== id);
+            try {
+                localStorage.setItem(CUSTOM_STAMPS_KEY, JSON.stringify(list));
+            } catch (e) { }
+        }
+
+        function loadSavedCustomStamps() {
+            const list = getSavedCustomStamps();
+            list.forEach(stampObj => {
+                const img = new Image();
+                img.onload = () => {
+                    const c = document.createElement('canvas');
+                    c.width = c.height = 300;
+                    c.getContext('2d').drawImage(img, 0, 0, 300, 300);
+                    addCustomStampButton(stampObj, c);
+                };
+                img.src = stampObj.dataUrl;
+            });
         }
 
         ensureFontLoaded().then(() => {
@@ -410,7 +584,7 @@
             }
             baseCtx.putImageData(prev.baseData, 0, 0);
             items = prev.items;
-            selectedItem = null;
+            selectItem(null);
             updateHistoryButtons();
             render();
         };
@@ -424,7 +598,7 @@
             baseCtx.clearRect(0, 0, baseCanvas.width, baseCanvas.height);
             baseCtx.drawImage(origCanvas, 0, 0);
             items = [];
-            selectedItem = null;
+            selectItem(null);
             resetView();
             render();
         };
@@ -483,7 +657,7 @@
                 baseCtx.drawImage(img, 0, 0, w, h);
 
                 items = [];
-                selectedItem = null;
+                selectItem(null);
                 historyStack = [];
                 resetView();
                 updateHistoryButtons();
@@ -508,35 +682,66 @@
         btnZoom.onclick = () => setMode('zoom');
         btnBlur.onclick = () => setMode('blur');
 
-        // テキスト追加
-        document.getElementById('addText').onclick = async () => {
-            if (!baseCanvas.width) return;
-            const text = prompt('表示する文字を入力してください:', 'サンプル文字');
-            if (!text) return;
+        // --- テキスト追加＆再編集（複数行・改行対応モーダル） ---
+        function openTextModal(targetItem = null) {
+            if (!baseCanvas.width) return alert('先に「📷 開く」から画像を選んでください。');
+            editingTargetItem = targetItem;
+            textModalTitle.textContent = targetItem ? '文字を編集（Enterで改行）' : '文字を追加（Enterで改行）';
+            textModalInput.value = targetItem ? targetItem.text : '';
+            textModal.classList.add('open');
+            setTimeout(() => textModalInput.focus(), 50);
+        }
+
+        function closeTextModal() {
+            textModal.classList.remove('open');
+            editingTargetItem = null;
+        }
+
+        textModalCancel.onclick = closeTextModal;
+
+        textModalOk.onclick = async () => {
+            const rawText = textModalInput.value;
+            if (!rawText.trim()) {
+                closeTextModal();
+                return;
+            }
 
             try {
-                await document.fonts.load(`800 70px ${FONT_NAME}`, text);
+                await document.fonts.load(`800 70px ${FONT_NAME}`, rawText);
             } catch (e) { }
 
             saveHistory();
-            const center = getVisibleCanvasCenter();
-            const item = {
-                type: 'text',
-                text,
-                x: center.x,
-                y: center.y,
-                size: Math.round(70 / Math.sqrt(viewScale)),
-                angle: 0,
-                fill: document.getElementById('fillColor').value,
-                stroke: document.getElementById('strokeColor').value
-            };
-            items.push(item);
-            selectItem(item);
+            if (editingTargetItem) {
+                editingTargetItem.text = rawText;
+                selectItem(editingTargetItem);
+            } else {
+                const center = getVisibleCanvasCenter();
+                const item = {
+                    type: 'text',
+                    text: rawText,
+                    x: center.x,
+                    y: center.y,
+                    size: Math.round(70 / Math.sqrt(viewScale)),
+                    angle: 0,
+                    fill: document.getElementById('fillColor').value,
+                    stroke: document.getElementById('strokeColor').value
+                };
+                items.push(item);
+                selectItem(item);
+            }
+            closeTextModal();
             setMode('select');
             render();
         };
 
-        // 自作スタンプ作成＆スタンプバーへ追加
+        document.getElementById('addText').onclick = () => openTextModal(null);
+        editTextBtn.onclick = () => {
+            if (selectedItem && selectedItem.type === 'text') {
+                openTextModal(selectedItem);
+            }
+        };
+
+        // 自作スタンプ作成＆ブラウザに永続保存
         document.getElementById('createStamp').addEventListener('change', (e) => {
             const file = e.target.files[0];
             if (!file) return;
@@ -562,10 +767,14 @@
                 sCtx.drawImage(img, sx, sy, minSide, minSide, 12, 12, 276, 276);
                 sCtx.restore();
 
-                addStampButton('🖼️自作', sCanvas);
-                alert('自作スタンプをスタンプバーに追加しました！タップして配置できます。');
+                const dataUrl = sCanvas.toDataURL('image/png');
+                const stampObj = { id: `cs_${Date.now()}`, dataUrl };
+                saveCustomStampToStorage(stampObj);
+                addCustomStampButton(stampObj, sCanvas);
+                alert('自作スタンプを保存＆スタンプバーに追加しました！次回起動時もそのまま使えます。');
             };
             img.src = URL.createObjectURL(file);
+            e.target.value = '';
         });
 
         // モザイクスタンプ配置
@@ -630,12 +839,13 @@
             if (!selectedItem) return;
             saveHistory();
             items = items.filter(i => i !== selectedItem);
-            selectedItem = null;
+            selectItem(null);
             render();
         };
 
         function selectItem(item) {
             selectedItem = item;
+            editTextBtn.style.display = (item && item.type === 'text') ? 'inline-block' : 'none';
             if (item) {
                 sizeSlider.value = Math.min(400, Math.max(15, Math.round(item.size)));
                 const deg = Math.round(item.angle || 0);
@@ -648,7 +858,6 @@
             }
         }
 
-        // スクリーン座標 → キャンバス内部ピクセル座標への変換（ズーム中も正確に一致）
         function screenToCanvasPos(clientX, clientY) {
             const rect = canvas.getBoundingClientRect();
             const scaleX = canvas.width / rect.width;
@@ -659,14 +868,20 @@
             };
         }
 
+        // アイテムの当たり判定・選択枠サイズ取得（複数行テキスト対応）
         function getItemBounds(it) {
             if (it.type === 'text') {
                 ctx.save();
                 ctx.font = `800 ${it.size}px ${FONT_NAME}, sans-serif`;
-                const w = Math.max(it.size, ctx.measureText(it.text).width + 24);
-                const h = it.size * 1.25;
+                const lines = it.text.split('\n');
+                let maxW = it.size;
+                for (const line of lines) {
+                    maxW = Math.max(maxW, ctx.measureText(line).width + 24);
+                }
+                const lineHeight = it.size * 1.2;
+                const h = lineHeight * lines.length + 10;
                 ctx.restore();
-                return { w, h };
+                return { w: maxW, h };
             }
             return { w: it.size, h: it.size };
         }
@@ -693,7 +908,7 @@
             return (Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180) / Math.PI;
         }
 
-        // --- タッチ／ポインター操作（画面ズームモード＆アイテム操作モード） ---
+        // --- タッチ／ポインター操作 ---
         canvasWrap.addEventListener('pointerdown', (e) => {
             if (!baseCanvas.width) return;
             canvasWrap.setPointerCapture(e.pointerId);
@@ -778,7 +993,6 @@
             if (!baseCanvas.width || !activePointers.has(e.pointerId)) return;
             activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-            // 【画面ズームモード中のピンチ拡大縮小＆パン】
             if (mode === 'zoom') {
                 if (isPinching && activePointers.size >= 2) {
                     const pts = Array.from(activePointers.values());
@@ -798,7 +1012,6 @@
                 return;
             }
 
-            // 【アイテムのピンチ拡大縮小＆回転】
             if (isPinching && activePointers.size >= 2 && selectedItem) {
                 const ptsScreen = Array.from(activePointers.values());
                 const p0 = screenToCanvasPos(ptsScreen[0].x, ptsScreen[0].y);
@@ -933,14 +1146,21 @@
                     ctx.textBaseline = 'middle';
                     ctx.lineJoin = 'round';
                     ctx.lineWidth = Math.max(2, size / 12);
-                    ctx.strokeStyle = item.stroke;
-                    ctx.strokeText(item.text, 0, 0);
-                    ctx.fillStyle = item.fill;
-                    ctx.fillText(item.text, 0, 0);
+
+                    const lines = item.text.split('\n');
+                    const lineHeight = size * 1.2;
+                    const startY = -((lines.length - 1) * lineHeight) / 2;
+
+                    lines.forEach((line, idx) => {
+                        const ly = startY + idx * lineHeight;
+                        ctx.strokeStyle = item.stroke;
+                        ctx.strokeText(line, 0, ly);
+                        ctx.fillStyle = item.fill;
+                        ctx.fillText(line, 0, ly);
+                    });
                     ctx.restore();
                 }
 
-                // 選択枠（ズーム倍率に合わせて線の太さを自動補正）
                 if (!forSave && item === selectedItem) {
                     const { w, h } = getItemBounds(item);
                     ctx.save();
