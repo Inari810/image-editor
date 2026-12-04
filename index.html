@@ -957,4 +957,233 @@
                     pinchStartItemAngle = selectedItem.angle || 0;
 
                     const center = getPinchCenter(p0, p1);
-                    dragOffset.x =
+                    dragOffset.x = center.x - selectedItem.x;
+                    dragOffset.y = center.y - selectedItem.y;
+                    saveHistory();
+                    render();
+                }
+                return;
+            }
+
+            isDragging = true;
+            hasMoved = false;
+
+            if (mode === 'blur') {
+                saveHistory();
+                applyBlur(pos.x, pos.y);
+                render();
+            } else {
+                let hit = null;
+                for (let i = items.length - 1; i >= 0; i--) {
+                    if (hitTest(items[i], pos.x, pos.y)) {
+                        hit = items[i];
+                        break;
+                    }
+                }
+                selectItem(hit);
+                if (hit) {
+                    dragOffset.x = pos.x - hit.x;
+                    dragOffset.y = pos.y - hit.y;
+                }
+                render();
+            }
+        });
+
+        canvasWrap.addEventListener('pointermove', (e) => {
+            if (!baseCanvas.width || !activePointers.has(e.pointerId)) return;
+            activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+            if (mode === 'zoom') {
+                if (isPinching && activePointers.size >= 2) {
+                    const pts = Array.from(activePointers.values());
+                    const currentDist = getPinchDistance(pts[0], pts[1]);
+                    const newScale = Math.min(6, Math.max(0.8, viewPinchStartScale * (currentDist / viewPinchStartDist)));
+                    const center = getPinchCenter(pts[0], pts[1]);
+
+                    viewScale = newScale;
+                    viewPanX = viewPinchStartPan.x + (center.x - viewPinchStartCenter.x);
+                    viewPanY = viewPinchStartPan.y + (center.y - viewPinchStartCenter.y);
+                    updateViewTransform();
+                } else if (isDragging && activePointers.size === 1) {
+                    viewPanX = e.clientX - panStart.x;
+                    viewPanY = e.clientY - panStart.y;
+                    updateViewTransform();
+                }
+                return;
+            }
+
+            if (isPinching && activePointers.size >= 2 && selectedItem) {
+                const ptsScreen = Array.from(activePointers.values());
+                const p0 = screenToCanvasPos(ptsScreen[0].x, ptsScreen[0].y);
+                const p1 = screenToCanvasPos(ptsScreen[1].x, ptsScreen[1].y);
+
+                const currentDist = getPinchDistance(p0, p1);
+                const scale = currentDist / pinchStartDist;
+                const newSize = Math.min(600, Math.max(15, Math.round(pinchStartSize * scale)));
+                selectedItem.size = newSize;
+                sizeSlider.value = Math.min(400, newSize);
+
+                const currentAngle = getPinchAngle(p0, p1);
+                const diffAngle = currentAngle - pinchStartAngle;
+                const newAngle = normalizeAngle(pinchStartItemAngle + diffAngle);
+                selectedItem.angle = newAngle;
+                angleSlider.value = newAngle;
+                angleVal.textContent = `${newAngle}°`;
+
+                const center = getPinchCenter(p0, p1);
+                selectedItem.x = center.x - dragOffset.x;
+                selectedItem.y = center.y - dragOffset.y;
+
+                render();
+                return;
+            }
+
+            if (!isDragging) return;
+            const pos = screenToCanvasPos(e.clientX, e.clientY);
+
+            if (mode === 'blur') {
+                applyBlur(pos.x, pos.y);
+                render();
+            } else if (selectedItem) {
+                if (!hasMoved) {
+                    saveHistory();
+                    hasMoved = true;
+                }
+                selectedItem.x = pos.x - dragOffset.x;
+                selectedItem.y = pos.y - dragOffset.y;
+                render();
+            }
+        });
+
+        function handlePointerUp(e) {
+            activePointers.delete(e.pointerId);
+            if (activePointers.size < 2) {
+                isPinching = false;
+            }
+            if (activePointers.size === 0) {
+                isDragging = false;
+                hasMoved = false;
+            }
+        }
+
+        canvasWrap.addEventListener('pointerup', handlePointerUp);
+        canvasWrap.addEventListener('pointercancel', handlePointerUp);
+
+        // PCブラウザ用（マウスホイールでの画面ズーム）
+        canvasWrap.addEventListener('wheel', (e) => {
+            if (!baseCanvas.width) return;
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 1.12 : 0.9;
+            viewScale = Math.min(6, Math.max(0.8, viewScale * delta));
+            updateViewTransform();
+        }, { passive: false });
+
+        // 手動ぼかし
+        function applyBlur(x, y) {
+            const r = brushSize;
+            const sx = Math.max(0, Math.floor(x - r));
+            const sy = Math.max(0, Math.floor(y - r));
+            const sw = Math.min(baseCanvas.width - sx, Math.ceil(r * 2));
+            const sh = Math.min(baseCanvas.height - sy, Math.ceil(r * 2));
+            if (sw <= 0 || sh <= 0) return;
+
+            const scale = 0.08;
+            const tmp = document.createElement('canvas');
+            tmp.width = Math.max(2, Math.floor(sw * scale));
+            tmp.height = Math.max(2, Math.floor(sh * scale));
+            const tCtx = tmp.getContext('2d');
+            tCtx.imageSmoothingEnabled = true;
+            tCtx.drawImage(baseCanvas, sx, sy, sw, sh, 0, 0, tmp.width, tmp.height);
+
+            baseCtx.save();
+            baseCtx.beginPath();
+            baseCtx.arc(x, y, r, 0, Math.PI * 2);
+            baseCtx.clip();
+            baseCtx.imageSmoothingEnabled = true;
+            baseCtx.drawImage(tmp, 0, 0, tmp.width, tmp.height, sx, sy, sw, sh);
+            baseCtx.restore();
+        }
+
+        function render(forSave = false) {
+            if (!baseCanvas.width) return;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(baseCanvas, 0, 0);
+
+            for (const item of items) {
+                const { x, y, size } = item;
+                const rad = ((item.angle || 0) * Math.PI) / 180;
+
+                if (item.type === 'mosaic') {
+                    const half = size / 2;
+                    const sx = Math.max(0, x - half), sy = Math.max(0, y - half);
+                    const sw = Math.min(canvas.width - sx, size), sh = Math.min(canvas.height - sy, size);
+                    if (sw > 0 && sh > 0) {
+                        const block = Math.max(8, Math.floor(size / 10));
+                        const tmp = document.createElement('canvas');
+                        tmp.width = Math.max(1, Math.floor(sw / block));
+                        tmp.height = Math.max(1, Math.floor(sh / block));
+                        tmp.getContext('2d').drawImage(canvas, sx, sy, sw, sh, 0, 0, tmp.width, tmp.height);
+
+                        ctx.save();
+                        ctx.translate(x, y);
+                        ctx.rotate(rad);
+                        ctx.imageSmoothingEnabled = false;
+                        ctx.drawImage(tmp, 0, 0, tmp.width, tmp.height, -size / 2, -size / 2, size, size);
+                        ctx.restore();
+                    }
+                } else if (item.type === 'stamp') {
+                    ctx.save();
+                    ctx.translate(x, y);
+                    ctx.rotate(rad);
+                    ctx.drawImage(item.img, -size / 2, -size / 2, size, size);
+                    ctx.restore();
+                } else if (item.type === 'text') {
+                    ctx.save();
+                    ctx.translate(x, y);
+                    ctx.rotate(rad);
+                    ctx.font = `800 ${size}px ${FONT_NAME}, sans-serif`;
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.lineJoin = 'round';
+                    ctx.lineWidth = Math.max(2, size / 12);
+
+                    const lines = item.text.split('\n');
+                    const lineHeight = size * 1.2;
+                    const startY = -((lines.length - 1) * lineHeight) / 2;
+
+                    lines.forEach((line, idx) => {
+                        const ly = startY + idx * lineHeight;
+                        ctx.strokeStyle = item.stroke;
+                        ctx.strokeText(line, 0, ly);
+                        ctx.fillStyle = item.fill;
+                        ctx.fillText(line, 0, ly);
+                    });
+                    ctx.restore();
+                }
+
+                if (!forSave && item === selectedItem) {
+                    const { w, h } = getItemBounds(item);
+                    ctx.save();
+                    ctx.translate(x, y);
+                    ctx.rotate(rad);
+                    ctx.strokeStyle = '#00ff00';
+                    ctx.lineWidth = Math.max(1.5, 3 / viewScale);
+                    ctx.strokeRect(-w / 2, -h / 2, w, h);
+                    ctx.restore();
+                }
+            }
+        }
+
+        document.getElementById('saveBtn').onclick = () => {
+            if (!baseCanvas.width) return;
+            render(true);
+            const link = document.createElement('a');
+            link.download = `edited_${Date.now()}.jpg`;
+            link.href = canvas.toDataURL('image/jpeg', 0.85);
+            link.click();
+            render(false);
+        };
+    </script>
+</body>
+
+</html>
