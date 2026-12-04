@@ -1,4 +1,4 @@
-const CACHE_NAME = "offline-img-editor-v7";
+const CACHE_NAME = "offline-img-editor-v8";
 const ASSETS = [
   "./",
   "./index.html",
